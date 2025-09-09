@@ -1,0 +1,410 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+/**
+ * 7v7 Play Designer (single-file React)
+ * - SVG field with draggable players
+ * - Draw routes by adding waypoints per player
+ * - Toggle Cover-2 zone shell overlay
+ * - Save/Load/Delete plays to/from localStorage
+ * - Export/Import JSON; Export SVG as file
+ *
+ * Styling uses Tailwind classes (no external UI libs required).
+ */
+
+const FIELD_W = 1000; // logical SVG width
+const FIELD_H = 500;  // logical SVG height
+
+// Utility helpers
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+const uid = () => Math.random().toString(36).slice(2, 9);
+
+const defaultPlayers = () => {
+  // Offense: 2 OB, 3 WR, 1 C, 1 QB
+  // Defense: 2 Rushers (R), 1 MLB, 2 CB, 2 S
+  // We'll position them in a basic balanced look on a short field
+  const OY = FIELD_H * 0.65;
+  const DY = FIELD_H * 0.40;
+  const midX = FIELD_W / 2;
+  return [
+    // Offense
+    { id: uid(), team: "O", role: "QB", label: "QB", x: midX, y: OY + 55, color: "#ffffff", stroke: "#111827", route: [] },
+    { id: uid(), team: "O", role: "C", label: "C",  x: midX, y: OY,      color: "#ffffff", stroke: "#111827", route: [] },
+    { id: uid(), team: "O", role: "OB", label: "OB", x: midX - 40, y: OY, color: "#ffffff", stroke: "#111827", route: [] },
+    { id: uid(), team: "O", role: "OB", label: "OB", x: midX + 40, y: OY, color: "#ffffff", stroke: "#111827", route: [] },
+    { id: uid(), team: "O", role: "WR", label: "R1", x: midX - 220, y: OY - 10, color: "#ffffff", stroke: "#111827", route: [] },
+    { id: uid(), team: "O", role: "WR", label: "R2", x: midX + 220, y: OY - 10, color: "#ffffff", stroke: "#111827", route: [] },
+    { id: uid(), team: "O", role: "WR", label: "R3", x: midX, y: OY - 70, color: "#ffffff", stroke: "#111827", route: [] },
+
+    // Defense
+    { id: uid(), team: "D", role: "R",  label: "Ru", x: midX - 55, y: DY + 25, color: "#1f2937", stroke: "#f9fafb", route: [] },
+    { id: uid(), team: "D", role: "R",  label: "Ru", x: midX + 55, y: DY + 25, color: "#1f2937", stroke: "#f9fafb", route: [] },
+    { id: uid(), team: "D", role: "MLB",label: "MLB",x: midX, y: DY + 5, color: "#1f2937", stroke: "#f9fafb", route: [] },
+    { id: uid(), team: "D", role: "CB", label: "CB", x: midX - 260, y: DY + 10, color: "#1f2937", stroke: "#f9fafb", route: [] },
+    { id: uid(), team: "D", role: "CB", label: "CB", x: midX + 260, y: DY + 10, color: "#1f2937", stroke: "#f9fafb", route: [] },
+    { id: uid(), team: "D", role: "S",  label: "S",  x: midX - 180, y: DY - 90, color: "#1f2937", stroke: "#f9fafb", route: [] },
+    { id: uid(), team: "D", role: "S",  label: "S",  x: midX + 180, y: DY - 90, color: "#1f2937", stroke: "#f9fafb", route: [] },
+  ];
+};
+
+const yardLines = Array.from({ length: 10 }, (_, i) => i + 1);
+
+function FieldGrid({ showHash = true }) {
+  // Render field background, sidelines, yard lines, and hashes as SVG.
+  const hashY = [FIELD_H * 0.33, FIELD_H * 0.66];
+  return (
+    <g>
+      {/* Field background */}
+      <rect x={0} y={0} width={FIELD_W} height={FIELD_H} fill="#15803d" rx={16} />
+      {/* Yard lines every 10 yards (we'll map to even spacing) */}
+      {yardLines.map((n) => (
+        <line key={n} x1={(n * FIELD_W) / 10} y1={20} x2={(n * FIELD_W) / 10} y2={FIELD_H - 20}
+          stroke="#e5e7eb" strokeDasharray="6 10" strokeWidth={1} />
+      ))}
+      {/* Sidelines */}
+      <rect x={12} y={12} width={FIELD_W - 24} height={FIELD_H - 24} fill="none" stroke="#f1f5f9" strokeWidth={3} rx={12} />
+      {/* Hash marks */}
+      {showHash && [0.25, 0.5, 0.75].map(pct => (
+        <line key={pct} x1={20} x2={FIELD_W - 20} y1={FIELD_H * pct} y2={FIELD_H * pct} stroke="#84cc16" strokeDasharray="2 18" />
+      ))}
+      {/* End zones tint (optional aesthetic) */}
+      <rect x={0} y={0} width={FIELD_W * 0.04} height={FIELD_H} fill="#14532d" opacity={0.25} />
+      <rect x={FIELD_W * 0.96} y={0} width={FIELD_W * 0.04} height={FIELD_H} fill="#14532d" opacity={0.25} />
+    </g>
+  );
+}
+
+function Player({ p, selected, onMouseDown, onClick }) {
+  return (
+    <g transform={`translate(${p.x}, ${p.y})`} className="cursor-pointer select-none" onMouseDown={(e) => onMouseDown(e, p)} onClick={(e) => { e.stopPropagation(); onClick?.(p); }}>
+      <circle r={16} fill={p.color} stroke={p.stroke} strokeWidth={3} />
+      <text textAnchor="middle" dominantBaseline="central" fontSize={11} fontWeight={700} fill={p.team === "O" ? "#111827" : "#f9fafb"}>{p.label}</text>
+      {selected && (
+        <circle r={22} fill="none" stroke="#f59e0b" strokeWidth={3} />
+      )}
+    </g>
+  );
+}
+
+function RoutePath({ p }) {
+  if (!p.route || p.route.length === 0) return null;
+  const d = `M ${p.x} ${p.y} ` + p.route.map(pt => `L ${pt.x} ${pt.y}`).join(" ");
+  return (
+    <>
+      <path d={d} fill="none" stroke={p.team === "O" ? "#0ea5e9" : "#f472b6"} strokeWidth={3} markerEnd="url(#arrow)" />
+      {p.route.map((pt, i) => (
+        <circle key={i} cx={pt.x} cy={pt.y} r={4} fill={p.team === "O" ? "#0ea5e9" : "#f472b6"} />
+      ))}
+    </>
+  );
+}
+
+function Cover2Overlay({ show }) {
+  if (!show) return null;
+  const deepHeight = FIELD_H * 0.45;
+  return (
+    <g opacity={0.18}>
+      {/* Deep halves */}
+      <rect x={20} y={12} width={(FIELD_W - 40) / 2} height={deepHeight} fill="#3b82f6" />
+      <rect x={20 + (FIELD_W - 40) / 2} y={12} width={(FIELD_W - 40) / 2} height={deepHeight} fill="#3b82f6" />
+      {/* Curl/flat zones for corners */}
+      <rect x={20} y={12 + deepHeight} width={(FIELD_W - 40) / 3.3} height={FIELD_H - 24 - deepHeight} fill="#22c55e" />
+      <rect x={20 + (FIELD_W - 40) - (FIELD_W - 40) / 3.3} y={12 + deepHeight} width={(FIELD_W - 40) / 3.3} height={FIELD_H - 24 - deepHeight} fill="#22c55e" />
+      {/* Hook/curl middle zone */}
+      <rect x={20 + (FIELD_W - 40) / 3.3} y={12 + deepHeight} width={(FIELD_W - 40) - 2 * ((FIELD_W - 40) / 3.3)} height={FIELD_H - 24 - deepHeight} fill="#a855f7" />
+    </g>
+  );
+}
+
+function ToolbarButton({ children, onClick, title, disabled }) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      className={`px-3 py-2 rounded-xl shadow-sm border text-sm font-medium mr-2 mb-2 transition active:scale-[.98] ${disabled ? "bg-gray-200 text-gray-400" : "bg-white hover:bg-gray-50"}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+export default function SevenOnSevenPlayDesigner() {
+  const [players, setPlayers] = useState(defaultPlayers);
+  const [selectedId, setSelectedId] = useState(null);
+  const [routeMode, setRouteMode] = useState(false);
+  const [snap, setSnap] = useState(true);
+  const [showCover2, setShowCover2] = useState(true);
+  const [playName, setPlayName] = useState("");
+  const svgRef = useRef(null);
+  const dragRef = useRef({ id: null, dx: 0, dy: 0, dragging: false });
+
+  const selectedPlayer = useMemo(() => players.find(p => p.id === selectedId) || null, [players, selectedId]);
+
+  useEffect(() => {
+    const onMove = (e) => {
+      if (!dragRef.current.dragging) return;
+      const svg = svgRef.current;
+      if (!svg) return;
+      const pt = svg.createSVGPoint();
+      pt.x = e.clientX; pt.y = e.clientY;
+      const ctm = svg.getScreenCTM();
+      const spt = pt.matrixTransform(ctm.inverse());
+      const x = clamp(spt.x + dragRef.current.dx, 20, FIELD_W - 20);
+      const y = clamp(spt.y + dragRef.current.dy, 12, FIELD_H - 12);
+      setPlayers(prev => prev.map(p => p.id === dragRef.current.id ? { ...p, x, y } : p));
+    };
+    const onUp = () => { dragRef.current.dragging = false; };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
+  }, []);
+
+  const handleMouseDownPlayer = (e, p) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedId(p.id);
+    const svg = svgRef.current;
+    if (!svg) return;
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX; pt.y = e.clientY;
+    const ctm = svg.getScreenCTM();
+    const spt = pt.matrixTransform(ctm.inverse());
+    dragRef.current = { id: p.id, dx: p.x - spt.x, dy: p.y - spt.y, dragging: true };
+  };
+
+  const handleFieldClick = (e) => {
+    if (!routeMode || !selectedPlayer) return;
+    const svg = svgRef.current; if (!svg) return;
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX; pt.y = e.clientY;
+    const ctm = svg.getScreenCTM();
+    const spt = pt.matrixTransform(ctm.inverse());
+    let x = clamp(spt.x, 20, FIELD_W - 20);
+    let y = clamp(spt.y, 12, FIELD_H - 12);
+    if (snap) {
+      const grid = 10; // snap to 10px grid
+      x = Math.round(x / grid) * grid;
+      y = Math.round(y / grid) * grid;
+    }
+    setPlayers(prev => prev.map(p => p.id === selectedPlayer.id ? { ...p, route: [...(p.route || []), { x, y }] } : p));
+  };
+
+  const clearRoute = () => {
+    if (!selectedPlayer) return;
+    setPlayers(prev => prev.map(p => p.id === selectedPlayer.id ? { ...p, route: [] } : p));
+  };
+
+  const undoWaypoint = () => {
+    if (!selectedPlayer) return;
+    setPlayers(prev => prev.map(p => p.id === selectedPlayer.id ? { ...p, route: (p.route || []).slice(0, -1) } : p));
+  };
+
+  const resetPositions = () => setPlayers(defaultPlayers());
+
+  // Play I/O
+  const STORAGE_KEY = "sevenonseven_plays_v1";
+  const getPlays = () => {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"); } catch { return []; }
+  };
+  const savePlay = () => {
+    const name = playName.trim() || `Play ${new Date().toLocaleString()}`;
+    const data = { id: uid(), name, players };
+    const all = getPlays();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify([data, ...all]));
+    setPlayName(name);
+    alert(`Saved: ${name}`);
+  };
+  const updatePlay = () => {
+    const name = playName.trim();
+    if (!name) { alert("Enter a play name to update"); return; }
+    const all = getPlays();
+    const idx = all.findIndex(p => p.name === name);
+    if (idx === -1) { alert("No saved play with that name"); return; }
+    all[idx] = { ...all[idx], players };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    alert(`Updated: ${name}`);
+  };
+  const loadPlay = (id) => {
+    const all = getPlays();
+    const p = all.find(pl => pl.id === id);
+    if (!p) return;
+    setPlayers(p.players);
+    setPlayName(p.name);
+  };
+  const deletePlay = (id) => {
+    const all = getPlays().filter(p => p.id !== id);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    forcePlaysRefresh();
+  };
+
+  const [, setRefresh] = useState(0);
+  const forcePlaysRefresh = () => setRefresh(v => v + 1);
+  const playsList = useMemo(() => getPlays(), [selectedId]);
+
+  const exportJSON = () => {
+    const blob = new Blob([JSON.stringify({ name: playName || "Untitled Play", players }, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${(playName || "play").replace(/\s+/g, "_")}.json`;
+    a.click(); URL.revokeObjectURL(url);
+  };
+
+  const importJSON = (file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(reader.result);
+        if (!data.players) throw new Error("Invalid file");
+        setPlayers(data.players);
+        setPlayName(data.name || "Imported Play");
+      } catch (e) { alert("Failed to import JSON"); }
+    };
+    reader.readAsText(file);
+  };
+
+  // Export SVG
+  const exportSVG = () => {
+    const svgEl = svgRef.current; if (!svgEl) return;
+    const clone = svgEl.cloneNode(true);
+    // Remove event handlers, add xmlns for standalone SVG
+    clone.removeAttribute("style");
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    const serializer = new XMLSerializer();
+    const svgString = serializer.serializeToString(clone);
+    const blob = new Blob([svgString], { type: "image/svg+xml" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${(playName || "play").replace(/\s+/g, "_")}.svg`;
+    a.click(); URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="min-h-screen w-full bg-slate-100 text-slate-900">
+      <header className="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between">
+        <h1 className="text-2xl font-bold tracking-tight">7v7 Play Designer</h1>
+        <div className="flex items-center gap-3">
+          <label className="flex items-center gap-2 bg-white rounded-xl px-3 py-2 border shadow-sm">
+            <span className="text-sm">Play name</span>
+            <input value={playName} onChange={(e) => setPlayName(e.target.value)} placeholder="Untitled" className="outline-none text-sm" />
+          </label>
+          <ToolbarButton onClick={savePlay} title="Save new play">Save</ToolbarButton>
+          <ToolbarButton onClick={updatePlay} title="Update by name">Update</ToolbarButton>
+          <ToolbarButton onClick={exportJSON} title="Export JSON">Export JSON</ToolbarButton>
+          <label className="px-3 py-2 rounded-xl shadow-sm border text-sm font-medium mr-2 mb-2 bg-white hover:bg-gray-50 cursor-pointer">
+            Import JSON
+            <input type="file" accept="application/json" className="hidden" onChange={(e) => e.target.files?.[0] && importJSON(e.target.files[0])} />
+          </label>
+          <ToolbarButton onClick={exportSVG} title="Download SVG of field">Export SVG</ToolbarButton>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 grid md:grid-cols-4 gap-4 pb-10">
+        {/* Left: field */}
+        <div className="md:col-span-3 bg-white rounded-2xl shadow border p-3">
+          <div className="flex items-center justify-between px-1 pb-2">
+            <div className="flex items-center gap-2">
+              <ToolbarButton onClick={() => setShowCover2(v => !v)}>{showCover2 ? "Hide Cover 2" : "Show Cover 2"}</ToolbarButton>
+              <ToolbarButton onClick={() => setRouteMode(v => !v)}>{routeMode ? "Finish Route" : "Add Route"}</ToolbarButton>
+              <ToolbarButton onClick={undoWaypoint} disabled={!selectedPlayer || !(selectedPlayer?.route?.length)}>Undo Waypoint</ToolbarButton>
+              <ToolbarButton onClick={clearRoute} disabled={!selectedPlayer}>Clear Route</ToolbarButton>
+              <ToolbarButton onClick={resetPositions}>Reset Players</ToolbarButton>
+            </div>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={snap} onChange={(e) => setSnap(e.target.checked)} />
+              Snap to grid
+            </label>
+          </div>
+
+          <div className="w-full overflow-hidden rounded-xl ring-1 ring-slate-200 bg-slate-50">
+            <svg
+              ref={svgRef}
+              viewBox={`0 0 ${FIELD_W} ${FIELD_H}`}
+              className="w-full h-[70vh] block"
+              onMouseDown={() => { dragRef.current.dragging = false; }}
+              onClick={handleFieldClick}
+            >
+              <defs>
+                <marker id="arrow" markerWidth="8" markerHeight="8" refX="4" refY="4" orient="auto-start-reverse">
+                  <path d="M 0 0 L 8 4 L 0 8 z" fill="#0ea5e9" />
+                </marker>
+              </defs>
+
+              <FieldGrid />
+              <Cover2Overlay show={showCover2} />
+
+              {/* Routes behind players so waypoints don't occlude labels */}
+              {players.map(p => <RoutePath key={p.id + "route"} p={p} />)}
+
+              {/* Players */}
+              {players.map(p => (
+                <Player key={p.id} p={p} selected={p.id === selectedId} onMouseDown={handleMouseDownPlayer} onClick={() => setSelectedId(p.id)} />
+              ))}
+            </svg>
+          </div>
+
+          <p className="text-xs text-slate-500 mt-2">
+            Tip: Select a player, click <span className="font-semibold">Add Route</span>, then click on the field to drop waypoints. Click <span className="font-semibold">Finish Route</span> when done.
+          </p>
+        </div>
+
+        {/* Right: inspector & playbook */}
+        <aside className="bg-white rounded-2xl shadow border p-4 space-y-4">
+          <section>
+            <h2 className="font-semibold mb-2">Player Inspector</h2>
+            {selectedPlayer ? (
+              <div className="space-y-2">
+                <div className="grid grid-cols-3 gap-2 text-sm">
+                  <div className="col-span-1 text-slate-600">Team</div>
+                  <div className="col-span-2 font-medium">{selectedPlayer.team === "O" ? "Offense" : "Defense"}</div>
+                  <div className="col-span-1 text-slate-600">Role</div>
+                  <div className="col-span-2 font-medium">{selectedPlayer.role}</div>
+                  <div className="col-span-1 text-slate-600">Label</div>
+                  <div className="col-span-2">
+                    <input className="w-full border rounded-lg px-2 py-1" value={selectedPlayer.label}
+                      onChange={(e) => setPlayers(prev => prev.map(p => p.id === selectedPlayer.id ? { ...p, label: e.target.value.slice(0, 4) } : p))} />
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <ToolbarButton onClick={() => setPlayers(prev => prev.map(p => p.id === selectedPlayer.id ? { ...p, route: [] } : p))}>Clear Route</ToolbarButton>
+                  <ToolbarButton onClick={() => setSelectedId(null)}>Deselect</ToolbarButton>
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm text-slate-500">Select a player to edit label and route.</p>
+            )}
+          </section>
+
+          <section>
+            <h2 className="font-semibold mb-2">Saved Plays</h2>
+            <div className="space-y-2 max-h-72 overflow-auto pr-1">
+              {getPlays().length === 0 && (
+                <p className="text-sm text-slate-500">No saved plays yet. Save one to see it here.</p>
+              )}
+              {getPlays().map(p => (
+                <div key={p.id} className="flex items-center justify-between border rounded-xl px-3 py-2">
+                  <div>
+                    <div className="font-medium text-sm">{p.name}</div>
+                    <div className="text-xs text-slate-500">{new Date(p.createdAt || Date.now()).toLocaleString?.() || ""}</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <ToolbarButton onClick={() => loadPlay(p.id)}>Load</ToolbarButton>
+                    <ToolbarButton onClick={() => deletePlay(p.id)}>Delete</ToolbarButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section>
+            <h2 className="font-semibold mb-2">About Cover 2</h2>
+            <p className="text-sm text-slate-600">Standard two-deep zone: safeties split the deep field; corners handle flats/curl; MLB patrols the middle hook/curl. Rushers pressure the QB. Toggle the overlay to visualize responsibilities while designing routes.</p>
+          </section>
+        </aside>
+      </main>
+
+      <footer className="max-w-6xl mx-auto px-4 pb-8 text-center text-xs text-slate-500">
+        Built for 7-on-7: 2 offensive blockers, 3 WRs, C (eligible), QB vs 2 rushers, MLB, 2 CBs, 2 safeties.
+      </footer>
+    </div>
+  );
+}
